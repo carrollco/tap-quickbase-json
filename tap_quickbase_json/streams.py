@@ -3,6 +3,7 @@
 import datetime
 from typing import Any, Dict, Iterable, List, Optional
 
+import dateutil.parser
 from singer_sdk import typing as th  # JSON Schema typing helpers
 from singer_sdk.streams import Stream
 
@@ -341,33 +342,59 @@ class QuickbaseJsonStream(Stream):
         self._replication_key = value
 
     def _request_records(self, context: Optional[dict]) -> Iterable[dict]:
-        skip = 0
-        total_records = 0
-        finished = False
+        """Requests records page by page, in order of the date modified.
 
-        date_modified_id = list(filter(lambda field: field["name"] == "date_modified", self.fields))[0][
-            "id"
-        ]
+        Quickbase runs the query again for every page. A record that is edited while we page moves to
+        the end, and the ones after it move up by one, so paging by a number of records to skip would
+        miss one of them. Each page here starts from the last record received instead. Records of that
+        second are requested again, so a record can be returned more than once.
+        """
+        date_modified_id = [field["id"] for field in self.fields if field["name"] == "date_modified"][0]
+        record_id_id = [field["id"] for field in self.fields if field["fieldType"] == "recordid"][0]
+        since = self.get_starting_replication_key_value(context)
+        after_key: Optional[int] = None
 
         self.logger.info("Fetching data for table %s (%s)", self.table["name"], self.table["id"])
-        while not finished:
-            request = self.client.request_records(
+        while True:
+            response = self.client.request_records(
                 table_id=self.table["id"],
                 table_name=self.table["name"],
                 field_ids=sorted([field["id"] for field in self.fields]),
                 date_modified_id=date_modified_id,
-                last_date_modified=self.get_starting_replication_key_value(context),
-                skip=skip,
+                last_date_modified=since,
+                key_id=None if after_key is None else record_id_id,
+                after_key=after_key or 0,
+            ).json()
+
+            metadata = response["metadata"]
+            finished = metadata["numRecords"] >= metadata["totalRecords"]
+            self.logger.info(
+                "%s: Retrieved %s/%s remaining records",
+                self.table["name"],
+                metadata["numRecords"],
+                metadata["totalRecords"],
             )
 
-            metadata = request.json()["metadata"]
-            total_records = metadata["totalRecords"]
-            skip = skip + metadata["numRecords"]
-            self.logger.info("%s: Retrieved %s/%s records", self.table["name"], skip, total_records)
+            yield from self._process_record_data(response["data"])
+            last = response["data"][-1] if response["data"] else {}
 
-            finished = skip >= total_records
+            if after_key is not None:
+                if finished:
+                    # That second is complete, continue with the next one
+                    since, after_key = self._next_second(since), None
+                else:
+                    after_key = last[str(record_id_id)]["value"]
+            elif finished:
+                return
+            elif last[str(date_modified_id)]["value"] != since:
+                since = last[str(date_modified_id)]["value"]
+            else:
+                # The page holds records of a single second, go through that second by record id
+                after_key = 0
 
-            yield from self._process_record_data(request.json()["data"])
+    @staticmethod
+    def _next_second(value: str) -> str:
+        return (dateutil.parser.parse(value) + datetime.timedelta(seconds=1)).isoformat()
 
     @staticmethod
     def _json_clean_values(value: Any, field_type: str) -> Any:

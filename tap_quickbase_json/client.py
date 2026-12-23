@@ -103,7 +103,8 @@ class QuickbaseClient:
         field_ids: list,
         date_modified_id: int,
         last_date_modified: Optional[str],
-        skip: int = 0,
+        key_id: Optional[int] = None,
+        after_key: int = 0,
     ) -> requests.Response:
         """Request records for a table.
 
@@ -113,7 +114,9 @@ class QuickbaseClient:
             field_ids: List of field ids.
             date_modified_id: Field id of the date modified field.
             last_date_modified: Only returns records modified on or after this datetime
-            skip: Number of records to skip initially.
+            key_id: Field id of the record id. When given, only returns records modified within the
+                second of last_date_modified, in order of record id.
+            after_key: With key_id, only returns records with a record id greater than this.
 
         """
         last_date_modified = last_date_modified or "1970-01-01T00:00:00Z"
@@ -123,31 +126,33 @@ class QuickbaseClient:
             "Converting last date modified to epoch: %s -> %i", last_date_modified, last_modified_epoch
         )
 
+        where = f"{{'{date_modified_id}'.OAF.'{last_modified_epoch}'}}"
+        if key_id is not None:
+            where += f"AND{{'{date_modified_id}'.BF.'{last_modified_epoch + 1000}'}}"
+            where += f"AND{{'{key_id}'.GT.'{after_key}'}}"
+
         body = {
             "from": table_id,
             "select": field_ids,
-            "options": {
-                "skip": skip,
-            },
             # Quickbase weird query language
             #   * https://help.quickbase.com/api-guide/componentsquery.html
             #   * OAF - On or after
-            "where": f"{{'{date_modified_id}'.OAF.'{last_modified_epoch}'}}",
+            #   * BF - Before
+            "where": where,
             # Hard-coding the sortBy field to be based on the last modified date
             #  This seems like a standard Quickbase field so it shouldn't need to be configurable
             "sortBy": [
                 {
-                    "fieldId": date_modified_id,
+                    "fieldId": date_modified_id if key_id is None else key_id,
                     "order": "ASC",
                 }
             ],
         }
 
         self.logger.info(
-            "Sending record request for table %s... from: %s, options: %s, where: %s, sortBy: %s",
+            "Sending record request for table %s... from: %s, where: %s, sortBy: %s",
             table_name,
             body["from"],
-            body["options"],
             body["where"],
             body["sortBy"],
         )
